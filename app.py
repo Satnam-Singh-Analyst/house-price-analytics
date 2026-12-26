@@ -1,7 +1,8 @@
 """
-Real Estate Price Prediction & Executive Dashboard (Pure Python Version)
-------------------------------------------------------------------------
-No C-extension/DLL dependencies required. Runs safely under restricted Windows AppLocker policies.
+House Price Analytics (NumPy OLS version)
+------------------------------------------
+No scikit-learn/scipy dependency. OLS is implemented directly with
+numpy.linalg.lstsq. Default data is synthetic (see README).
 
 Run with:  python -m streamlit run app.py
 """
@@ -14,8 +15,8 @@ TARGET = "Price"
 
 st.set_page_config(page_title="House Price Intelligence", page_icon="🏡", layout="wide")
 
-st.title("🏡 Real Estate Price Prediction & Executive Dashboard")
-st.markdown("### Business Intelligence & AI-Powered Housing Insights")
+st.title("🏡 House Price Analytics")
+st.markdown("### OLS linear regression (NumPy) on synthetic demo data, or your uploaded CSV")
 
 
 # ----------------------------------------------------------------------------
@@ -46,6 +47,7 @@ def clean_data(df: pd.DataFrame) -> pd.DataFrame:
     df = df[FEATURES + [TARGET]].apply(pd.to_numeric, errors="coerce")
     df = df.dropna().drop_duplicates()
     df = df[(df[TARGET] > 0) & (df["SquareFeet"] > 0)]
+    df = df[(df["Bedrooms"] >= 0) & (df["Bathrooms"] >= 0) & (df["Age"] >= 0)]
     return df.reset_index(drop=True)
 
 
@@ -56,7 +58,15 @@ uploaded = st.sidebar.file_uploader(
 )
 
 if uploaded is not None:
-    raw = pd.read_csv(uploaded)
+    try:
+        raw = pd.read_csv(uploaded)
+    except Exception as exc:  # malformed/empty/non-CSV upload
+        st.sidebar.error(f"Could not read that CSV ({exc}). Using synthetic data.")
+        raw = generate_synthetic_data()
+        source_label = "Synthetic dataset (500 properties)"
+        uploaded = None
+    # fall through to column check below only if the read succeeded
+if uploaded is not None:
     missing_cols = [c for c in FEATURES + [TARGET] if c not in raw.columns]
     if missing_cols:
         st.sidebar.error(f"Missing columns: {', '.join(missing_cols)}. Using synthetic data.")
@@ -121,7 +131,8 @@ def train_linear_model(data: pd.DataFrame):
     importance_pct = pd.Series(coef_importance / coef_importance.sum(), index=FEATURES).sort_values(ascending=False)
 
     results = pd.DataFrame({"Actual": y_test, "Predicted": preds})
-    return weights, {"r2": r2, "rmse": rmse, "mae": mae}, importance_pct, results
+    resid_sd = float(np.std(y_test - preds, ddof=1)) if len(y_test) > 1 else float(mae)
+    return weights, {"r2": r2, "rmse": rmse, "mae": mae, "resid_sd": resid_sd}, importance_pct, results
 
 
 weights, metrics, importance, results = train_linear_model(df)
@@ -166,12 +177,20 @@ age = st.sidebar.slider("Property Age (Years)", 0, 50, 10)
 input_vector = np.array([1.0, sqft, beds, baths, age])
 prediction = float(input_vector @ weights)
 
-# Uncertainty estimate based on Mean Absolute Error
-low, high = prediction - metrics["mae"], prediction + metrics["mae"]
+# Approximate 80% prediction interval: +/- 1.28 * residual SD.
+# (Not a confidence interval for the mean; ignores parameter uncertainty.
+#  The previous +/- MAE band covered only about 57% of outcomes.)
+half_width = 1.2816 * metrics["resid_sd"]
+low, high = prediction - half_width, prediction + half_width
 
 st.subheader("💡 Estimated Property Value")
 st.success(f"Predicted Valuation: **${prediction:,.2f}**")
-st.caption(f"Estimated range based on test set MAE: ${low:,.0f} –${high:,.0f}")
+st.caption(f"Approximate 80% prediction interval (residual-based): ${low:,.0f} – ${high:,.0f}")
+# Warn on extrapolation beyond the training ranges
+_ranges = {c: (df[c].min(), df[c].max()) for c in FEATURES}
+_outside = [c for c, v in zip(FEATURES, [sqft, beds, baths, age]) if v < _ranges[c][0] or v > _ranges[c][1]]
+if _outside:
+    st.warning(f"Outside the training range for: {', '.join(_outside)}. OLS extrapolates linearly; treat this prediction as unvalidated.")
 
 # ----------------------------------------------------------------------------
 # 5. RISK & ACTION RECOMMENDATIONS
@@ -191,13 +210,14 @@ else:
 top_feature = importance.index[0]
 top_share = importance.iloc[0] * 100
 
-st.subheader("🎯 Executive Risk & Action Matrix")
+st.subheader("🎯 Illustrative Age-Group Comparison")
 st.info(
     f"""
 * **Primary Value Driver:** `{top_feature}` explains **{top_share:.0f}%** of relative model impact.
 * **Risk Factor:** {risk_text}
-* **Strategic Action:** Real estate funds should target larger properties (> 2,500 sqft) with ages under 10 years
-  to maximize return on investment (ROI), and apply a repair-cost buffer to older stock.
+* **Illustrative note:** this unadjusted price-per-sq-ft comparison does not
+  control for size or rooms and is not an investment/ROI model. The regression
+  age coefficient (holding size and rooms constant) is the cleaner estimate.
 * **Model Reliability:** R² = {metrics['r2']:.2f} on unseen data; typical error ≈ ${metrics['mae']:,.0f} per property.
 """
 )
